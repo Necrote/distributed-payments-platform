@@ -88,6 +88,12 @@
       <scope>runtime</scope>
     </dependency>
 
+    <!-- Phase 4. Version managed by the Spring Boot parent. -->
+    <dependency>
+      <groupId>org.springframework.kafka</groupId>
+      <artifactId>spring-kafka</artifactId>
+    </dependency>
+
     <!-- No Lombok anywhere in this repository. Java 21 records cover the DTO/event cases, and
          @Data on a JPA entity generates equals/hashCode over mutable fields, which is a real bug
          in a system that puts entities in collections. -->
@@ -110,6 +116,12 @@
     <dependency>
       <groupId>org.testcontainers</groupId>
       <artifactId>postgresql</artifactId>
+      <scope>test</scope>
+    </dependency>
+    <!-- The apache/kafka image, the same one docker-compose runs, so tests and the stack agree. -->
+    <dependency>
+      <groupId>org.testcontainers</groupId>
+      <artifactId>kafka</artifactId>
       <scope>test</scope>
     </dependency>
   </dependencies>
