@@ -7,11 +7,12 @@ Java 21 · Spring Boot 3 · PostgreSQL · Kafka · Redis · Kubernetes · Resili
 
 [![ci](https://github.com/Necrote/distributed-payments-platform/actions/workflows/ci.yml/badge.svg)](https://github.com/Necrote/distributed-payments-platform/actions/workflows/ci.yml)
 
-> **Status: Phase 3 in progress.** `payment-service` runs end to end in Docker: create, fetch,
-> capture and refund through an enforced state machine, on PostgreSQL, tested in CI against a real
-> PostgreSQL. `POST /payments` is idempotent, and it authorises each new payment with the
+> **Status: Phase 4 started (`v0.1` tagged).** `payment-service` runs end to end in Docker: create,
+> fetch, capture and refund through an enforced state machine, on PostgreSQL, tested in CI against a
+> real PostgreSQL. `POST /payments` is idempotent, and it authorises each new payment with the
 > processor simulator, with bounded latency, bounded retries, a circuit breaker and a bulkhead,
-> recording every attempt. **Reconciliation, Kafka and the ledger are not built yet.**
+> recording every attempt. Kafka runs and the event contract is defined, but **payments don't publish
+> events yet: the outbox, the ledger and reconciliation are not built.**
 > The rest of this README describes the target design; [the roadmap](#roadmap-and-honest-status)
 > says exactly which parts are real today.
 
@@ -98,6 +99,29 @@ curl -X POST http://localhost:8080/payments -H 'Content-Type: application/json' 
 
 To make the processor misbehave on purpose - slow, failing, duplicating, down - see
 [Failure handling](#failure-handling): one curl per failure mode.
+
+### Kafka (Phase 4, in progress)
+
+```bash
+docker compose --profile phase4 up -d --wait    # adds the broker; kafka-init creates the topics and exits
+docker exec dpp-kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list
+```
+
+Six topics, created explicitly because auto-creation is off on purpose: `payment.created`,
+`payment.authorized`, `payment.captured`, `payment.failed`, `payment.refunded`, `ledger.posted`. A
+mistyped topic name fails at the producer instead of quietly creating a topic nobody reads.
+
+- **Two listeners, and the wrong one hangs.** From your machine (IDE, tests) the broker is
+  `localhost:29092`. From inside the compose network it's `kafka:9092`. Point a container at
+  `kafka:29092` and it connects, is told to use `localhost:29092`, and then hangs on metadata with no
+  error. That was reproduced: `kafka:9092` listed the topics in 3s, and `kafka:29092` was still hanging
+  at 40s.
+- **On Windows Git Bash**, prefix `docker exec` commands with `MSYS_NO_PATHCONV=1`, or Git Bash rewrites
+  `/opt/kafka/...` into a Windows path and the command isn't found.
+- **What exists today:** the broker, the topics, a producer configured with `acks=all` and idempotence,
+  and the event contract (`PaymentEvent`, a sealed interface of five records). `KafkaRoundTripIT`
+  round-trips an event through a real broker. **Nothing in the payment flow publishes yet.** That's the
+  transactional outbox, next.
 
 Every error is an RFC 7807 `application/problem+json` body. The full API is at
 <http://localhost:8080/swagger-ui.html>. On Windows PowerShell, `curl` is an alias for
@@ -443,8 +467,10 @@ plus a deterministic twin that forces the stale read.
   still returns `501` for `/capture`, `/refund` and `/control/reset`.
 - **An attempt row keeps only its last call's outcome.** Since retries share a row, the outcomes of
   earlier failed calls are in the logs, not the table.
-- **No Kafka, outbox or ledger.** `GET /payments/{id}/ledger` returns `501`. `ledger-service` is a
-  placeholder with no runnable logic.
+- **No events are published yet, and there's no ledger.** Kafka, the topics, a configured producer and
+  the event contract exist, but no outbox writes events and nothing consumes them.
+  `GET /payments/{id}/ledger` returns `501`, and `ledger-service` is a placeholder with no runnable
+  logic.
 - **Concurrency is proven for capture only.** Two simultaneous captures give exactly one `200`
   and one `409`, and the test fails if `@Version` is removed. Refund takes the same path but has
   no race test of its own yet.
@@ -467,8 +493,8 @@ plus a deterministic twin that forces the stale read.
 |---|---|---|
 | 1 | Payment lifecycle, state machine, PostgreSQL, OpenAPI, Docker | Done |
 | 2 | Idempotency, unique constraints, optimistic locking, concurrency tests | **In progress**: idempotent create and concurrent capture done; required key and expiry sweep next |
-| 3 | Processor simulator, timeouts, retry, circuit breaker, bulkhead (`v0.1`) | **In progress**: simulator, authorisation, timeouts, bounded retry, circuit breaker and bulkhead done; ADR-008 in full and the `v0.1` tag next |
-| 4 | Kafka, transactional outbox, ledger service, idempotent consumers (`v0.2`) | Scaffolded (no runnable logic) |
+| 3 | Processor simulator, timeouts, retry, circuit breaker, bulkhead (`v0.1`) | Done, tagged `v0.1`. Reconciliation of unknown outcomes deferred |
+| 4 | Kafka, transactional outbox, ledger service, idempotent consumers (`v0.2`) | **In progress**: broker, topics, producer config and event contract done; outbox next |
 | 5 | Redis cache and idempotency acceleration, measured | Not started |
 | 6 | OpenTelemetry, Prometheus, Grafana, structured logging | Not started |
 | 7 | Kubernetes, Helm, probes, HPA scaling experiments | Not started |
