@@ -157,6 +157,10 @@
              2026-11-02  Day 15          158/187 killed = 84%  (test strength 96%)
              2026-11-05  Day 16          172/202 killed = 85%  (test strength 96%)
              2026-11-13  Day 17          187/217 killed = 86%  (test strength 96%)
+             2026-11-25  Day 20          203/223 killed = 91%  (test strength 97%)
+           Day 20's jump is unit tests for create and capture, written for the outbox events. Their
+           first version still let mutants survive - a capture that never moved the status, the
+           idempotency-key branch of create - so they were tightened before the gate moved.
            Day 14 first measured 112/156 = 72% and failed the gate: the new authorisation halves of
            PaymentApplicationService were integration-tested only. PaymentApplicationServiceTest
            covers them at unit level now.
@@ -168,10 +172,11 @@
            503.
            The gate is the measured whole percentage. PIT rounds before comparing, so a lost kill
            can pass if the score still rounds to the gate: read the score, not only the build.
-           Proven: @Disabled on PaymentAuthorizerTest fails the build. Raise it when the score rises; never lower it to make a red build
-           green.
+           Proven: @Disabled on PaymentAuthorizerTest fails the build, and on Day 20 @Disabled on
+           PaymentApplicationServiceTest took it to 76 and failed it. Raise it when the score rises;
+           never lower it to make a red build green.
            Most of what is left unkilled is NO_COVERAGE in code only the *IT tests exercise
-           (create/capture/refund, IdempotencyKey): PIT runs unit tests, not Testcontainers. -->
+           (refund, IdempotencyKey): PIT runs unit tests, not Testcontainers. -->
 
       <plugin>
         <groupId>org.pitest</groupId>
@@ -199,7 +204,7 @@
             <mutator>REMOVE_CONDITIONALS</mutator>
           </mutators>
           <timestampedReports>false</timestampedReports>
-          <mutationThreshold>86</mutationThreshold>
+          <mutationThreshold>91</mutationThreshold>
           <!-- <failWhenNoMutations>true</failWhenNoMutations> -->
         </configuration>
       </plugin>
