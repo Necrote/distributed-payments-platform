@@ -10,6 +10,8 @@ import com.vivekpatel.payments.domain.Money;
 import com.vivekpatel.payments.domain.Payment;
 import com.vivekpatel.payments.domain.PaymentAttempt;
 import com.vivekpatel.payments.domain.PaymentStatus;
+import com.vivekpatel.payments.events.PaymentEvent;
+import com.vivekpatel.payments.outbox.Outbox;
 import com.vivekpatel.payments.persistence.IdempotencyKeyRepository;
 import com.vivekpatel.payments.persistence.PaymentAttemptRepository;
 import com.vivekpatel.payments.persistence.PaymentRepository;
@@ -29,6 +31,11 @@ import org.springframework.transaction.annotation.Transactional;
  * The one exception is {@link PaymentResponse}: the idempotency row stores the response a retry
  * replays, and that body has to come from the same DTO the controller returns, or a replay would
  * differ from the original.
+ *
+ * <p><b>Every state change other services care about records its event in the same transaction</b>,
+ * through the {@link Outbox}: created, authorised or failed, captured. The event and the change
+ * commit together or not at all. Nothing here talks to Kafka, so no payment depends on the broker
+ * being up; publishing the recorded events is a separate job.
  */
 @Service
 public class PaymentApplicationService {
@@ -36,6 +43,7 @@ public class PaymentApplicationService {
     private final PaymentRepository payments;
     private final IdempotencyKeyRepository idempotencyKeys;
     private final PaymentAttemptRepository attempts;
+    private final Outbox outbox;
     private final ObjectMapper objectMapper;
     private final Clock clock;
     private final Duration keyTtl;
@@ -44,12 +52,14 @@ public class PaymentApplicationService {
             PaymentRepository payments,
             IdempotencyKeyRepository idempotencyKeys,
             PaymentAttemptRepository attempts,
+            Outbox outbox,
             ObjectMapper objectMapper,
             Clock clock,
             @Value("${payments.idempotency.key-ttl}") Duration keyTtl) {
         this.payments = payments;
         this.idempotencyKeys = idempotencyKeys;
         this.attempts = attempts;
+        this.outbox = outbox;
         this.objectMapper = objectMapper;
         this.clock = clock;
         this.keyTtl = keyTtl;
@@ -95,6 +105,9 @@ public class PaymentApplicationService {
 
         Payment payment = payments.save(
                 Payment.create(merchantId, amount, paymentMethodToken, externalReference, clock));
+        outbox.record(new PaymentEvent.PaymentCreated(
+                UUID.randomUUID(), payment.getId(), payment.getCreatedAt(), payment.getMerchantId(),
+                payment.getAmount().minorUnits(), payment.getAmount().currencyCode()));
 
         if (claim != null) {
             // Managed entity: dirty checking issues the UPDATE at commit, after the payment INSERT
@@ -151,6 +164,12 @@ public class PaymentApplicationService {
         // whole operation.
         Payment payment = load(paymentId);
         payment.transitionTo(PaymentStatus.CAPTURED, clock);
+        // The ledger's trigger: the first event that is a real money movement. If the version check
+        // fails this transaction at commit, the event goes with it - a losing capture publishes
+        // nothing.
+        outbox.record(new PaymentEvent.PaymentCaptured(
+                UUID.randomUUID(), payment.getId(), payment.getUpdatedAt(), payment.getMerchantId(),
+                payment.getAmount().minorUnits(), payment.getAmount().currencyCode()));
         return payment;
     }
 
@@ -232,7 +251,12 @@ public class PaymentApplicationService {
 
         Payment payment = load(attempt.getPaymentId());
         Optional<PaymentStatus> target = result.outcome().paymentStatusAfterAuthorization();
-        target.ifPresent(status -> payment.transitionTo(status, clock));
+        // An unknown outcome moves nothing, so it has no event: "we don't know" is not news to
+        // publish, and a consumer that heard "failed" would be wrong half the time.
+        target.ifPresent(status -> {
+            payment.transitionTo(status, clock);
+            outbox.record(authorizationEvent(payment, status, result));
+        });
 
         if (idempotencyKey != null) {
             HttpStatus responseStatus = target.isPresent() ? HttpStatus.CREATED : HttpStatus.GATEWAY_TIMEOUT;
@@ -242,6 +266,22 @@ public class PaymentApplicationService {
                             payment.getId(), responseStatus.value(), responseBody(payment)));
         }
         return payment;
+    }
+
+    /** The event for where authorisation left the payment: the only two places it can go. */
+    private static PaymentEvent authorizationEvent(Payment payment, PaymentStatus status, AttemptResult result) {
+        return switch (status) {
+            case AUTHORIZED -> new PaymentEvent.PaymentAuthorized(
+                    UUID.randomUUID(), payment.getId(), payment.getUpdatedAt(), payment.getMerchantId(),
+                    payment.getAmount().minorUnits(), payment.getAmount().currencyCode(),
+                    result.processorReference());
+            // A decline code, or why the processor refused it. Never empty: an event without a
+            // reason would fail its own validation and take the whole transaction down with it.
+            case FAILED -> new PaymentEvent.PaymentFailed(
+                    UUID.randomUUID(), payment.getId(), payment.getUpdatedAt(), payment.getMerchantId(),
+                    result.errorCode() != null ? result.errorCode() : "UNSPECIFIED");
+            default -> throw new IllegalStateException("Authorisation cannot end in " + status);
+        };
     }
 
     private PaymentAttempt loadAttempt(UUID attemptId) {

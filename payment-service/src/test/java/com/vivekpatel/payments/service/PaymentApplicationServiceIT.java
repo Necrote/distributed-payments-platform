@@ -99,6 +99,12 @@ class PaymentApplicationServiceIT {
         assertThat(jdbc.queryForObject(
                         "SELECT count(*) FROM payments WHERE merchant_id = 'merchant-rollback'", Long.class))
                 .isZero();
+        // And the event: recorded in the same transaction, so it never existed either. Otherwise
+        // the ledger would one day post money for a payment that was never created.
+        assertThat(jdbc.queryForObject(
+                        "SELECT count(*) FROM outbox_events WHERE payload ->> 'merchantId' = 'merchant-rollback'",
+                        Long.class))
+                .isZero();
     }
 
     @Test
