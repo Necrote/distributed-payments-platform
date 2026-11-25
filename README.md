@@ -11,8 +11,9 @@ Java 21 · Spring Boot 3 · PostgreSQL · Kafka · Redis · Kubernetes · Resili
 > fetch, capture and refund through an enforced state machine, on PostgreSQL, tested in CI against a
 > real PostgreSQL. `POST /payments` is idempotent, and it authorises each new payment with the
 > processor simulator, with bounded latency, bounded retries, a circuit breaker and a bulkhead,
-> recording every attempt. Kafka runs and the event contract is defined, but **payments don't publish
-> events yet: the outbox, the ledger and reconciliation are not built.**
+> recording every attempt. Every state change other services care about records its event in a
+> transactional outbox, in the same transaction, so payments succeed with Kafka down. **Nothing
+> publishes those events to Kafka yet, and the ledger and reconciliation are not built.**
 > The rest of this README describes the target design; [the roadmap](#roadmap-and-honest-status)
 > says exactly which parts are real today.
 
@@ -120,8 +121,16 @@ mistyped topic name fails at the producer instead of quietly creating a topic no
   `/opt/kafka/...` into a Windows path and the command isn't found.
 - **What exists today:** the broker, the topics, a producer configured with `acks=all` and idempotence,
   and the event contract (`PaymentEvent`, a sealed interface of five records). `KafkaRoundTripIT`
-  round-trips an event through a real broker. **Nothing in the payment flow publishes yet.** That's the
-  transactional outbox, next.
+  round-trips an event through a real broker.
+- **The outbox writes; nothing publishes yet.** Creating, authorising, failing or capturing a payment
+  writes its event into `outbox_events` in the same transaction as the change. There is no Kafka call
+  anywhere on that path, so the broker being down can't fail a payment. With Kafka stopped, five
+  payments and a capture all succeeded and left 11 unpublished rows. The publisher that drains them is
+  next. Watch them accumulate:
+
+  ```bash
+  docker exec dpp-postgres psql -U payments -d payments -c "SELECT event_type, count(*) FILTER (WHERE published_at IS NULL) AS unpublished FROM outbox_events GROUP BY 1"
+  ```
 
 Every error is an RFC 7807 `application/problem+json` body. The full API is at
 <http://localhost:8080/swagger-ui.html>. On Windows PowerShell, `curl` is an alias for
@@ -391,7 +400,8 @@ plus a deterministic twin that forces the stale read.
 | 2026-10-30, processor integration | 130 / 156 | 83% | 98% | 87% |
 | 2026-11-02, bounded retries | 158 / 187 | 84% | 96% | 89% |
 | 2026-11-05, circuit breaker | 172 / 202 | 85% | 96% | 90% |
-| 2026-11-13, bulkhead, one attempt per request id | 187 / 217 | **86%** | 96% | 90% |
+| 2026-11-13, bulkhead, one attempt per request id | 187 / 217 | 86% | 96% | 90% |
+| 2026-11-25, transactional outbox | 203 / 223 | **91%** | 97% | 94% |
 
 - **Line coverage moved one point, and mutation score moved eleven.** The `Payment` entity's lines
   were already *executed* by other tests, but nothing asserted on them. Deleting the state-machine
@@ -400,7 +410,7 @@ plus a deterministic twin that forces the stale read.
 - **The gate caught new code.** The processor integration first measured 72%, which failed the build.
   The new authorisation logic only had integration tests, so it got unit tests rather than a lower
   gate.
-- **The CI gate is 86**, the measured whole percentage. PIT rounds before comparing, so a lost kill
+- **The CI gate is 91**, the measured whole percentage. PIT rounds before comparing, so a lost kill
   can pass if the score still rounds to the gate. Disabling `PaymentAuthorizerTest` fails the build.
   That was checked before trusting the gate. The gate goes up as the score does.
 - **What's left:** seven survivors that change no behaviour: `target == null` in
@@ -408,8 +418,8 @@ plus a deterministic twin that forces the stale read.
   `PaymentAuthorizer` (a log condition, Resilience4j's metrics-only `onComplete`, a nanosecond
   boundary on the deadline, and a null check whose mutant ends the same way); and one in
   `IdempotentPaymentCreator` that looks up a null key, finds nothing, and gives the same `503`. The
-  other 23 unkilled mutants are in code only the integration tests reach,
-  mostly `PaymentApplicationService` and `IdempotencyKey`. PIT doesn't run Testcontainers, so that code
+  other 13 unkilled mutants are in code only the integration tests reach,
+  mostly refunds and `IdempotencyKey`. PIT doesn't run Testcontainers, so that code
   is well tested but not mutation-tested. `ProcessorClient` is outside PIT's scope too: it's tested,
   but the score says nothing about it.
 
@@ -467,8 +477,9 @@ plus a deterministic twin that forces the stale read.
   still returns `501` for `/capture`, `/refund` and `/control/reset`.
 - **An attempt row keeps only its last call's outcome.** Since retries share a row, the outcomes of
   earlier failed calls are in the logs, not the table.
-- **No events are published yet, and there's no ledger.** Kafka, the topics, a configured producer and
-  the event contract exist, but no outbox writes events and nothing consumes them.
+- **Events are recorded but not published, and there's no ledger.** The outbox fills with every
+  payment's events, but nothing sends them to Kafka yet and nothing consumes them. A refund records no
+  event either: `payment.refunded` means confirmed, and refunds only reach `REFUND_PENDING`.
   `GET /payments/{id}/ledger` returns `501`, and `ledger-service` is a placeholder with no runnable
   logic.
 - **Concurrency is proven for capture only.** Two simultaneous captures give exactly one `200`
@@ -494,7 +505,7 @@ plus a deterministic twin that forces the stale read.
 | 1 | Payment lifecycle, state machine, PostgreSQL, OpenAPI, Docker | Done |
 | 2 | Idempotency, unique constraints, optimistic locking, concurrency tests | **In progress**: idempotent create and concurrent capture done; required key and expiry sweep next |
 | 3 | Processor simulator, timeouts, retry, circuit breaker, bulkhead (`v0.1`) | Done, tagged `v0.1`. Reconciliation of unknown outcomes deferred |
-| 4 | Kafka, transactional outbox, ledger service, idempotent consumers (`v0.2`) | **In progress**: broker, topics, producer config and event contract done; outbox next |
+| 4 | Kafka, transactional outbox, ledger service, idempotent consumers (`v0.2`) | **In progress**: broker, topics, producer config, event contract and outbox writes done; the publisher next |
 | 5 | Redis cache and idempotency acceleration, measured | Not started |
 | 6 | OpenTelemetry, Prometheus, Grafana, structured logging | Not started |
 | 7 | Kubernetes, Helm, probes, HPA scaling experiments | Not started |
