@@ -83,6 +83,22 @@ public class OutboxEvent implements Persistable<UUID> {
         return row;
     }
 
+    /** The broker acknowledged it. Called by the publisher, inside the transaction holding its lock. */
+    public void markPublished(Instant at) {
+        this.publishedAt = at;
+    }
+
+    /**
+     * A publish attempt failed. The row stays unpublished and will be tried again. The error is
+     * truncated to the column's 512 characters: losing the end of a stack message is better than
+     * failing the update that records it.
+     */
+    public void recordFailure(String error) {
+        this.attempts++;
+        String message = error == null ? "unknown" : error;
+        this.lastError = message.length() > 512 ? message.substring(0, 512) : message;
+    }
+
     @PostLoad
     @PostPersist
     void markNotNew() {
