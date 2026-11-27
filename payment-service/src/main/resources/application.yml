@@ -109,6 +109,15 @@ payments:
     total-deadline: 4400ms
   idempotency:
     key-ttl: 24h                    # how long a replayed key returns the original response
+  outbox:
+    publisher:
+      enabled: ${PAYMENTS_OUTBOX_PUBLISHER_ENABLED:true}
+      # Wait this long after a drain finishes before looking again. Every instance polls; SKIP
+      # LOCKED keeps them from taking the same rows.
+      poll-interval-ms: 500
+      # Rows locked per transaction. Bigger batches hold their locks, and a database connection,
+      # for longer while each is sent.
+      batch-size: 100
 
 resilience4j:
   timelimiter:
