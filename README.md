@@ -12,8 +12,9 @@ Java 21 · Spring Boot 3 · PostgreSQL · Kafka · Redis · Kubernetes · Resili
 > real PostgreSQL. `POST /payments` is idempotent, and it authorises each new payment with the
 > processor simulator, with bounded latency, bounded retries, a circuit breaker and a bulkhead,
 > recording every attempt. Every state change other services care about records its event in a
-> transactional outbox, in the same transaction, so payments succeed with Kafka down. **Nothing
-> publishes those events to Kafka yet, and the ledger and reconciliation are not built.**
+> transactional outbox, in the same transaction, so payments succeed with Kafka down; a publisher
+> drains it to Kafka from every instance at once. **Nothing consumes the events yet: the ledger and
+> reconciliation are not built.**
 > The rest of this README describes the target design; [the roadmap](#roadmap-and-honest-status)
 > says exactly which parts are real today.
 
@@ -122,15 +123,30 @@ mistyped topic name fails at the producer instead of quietly creating a topic no
 - **What exists today:** the broker, the topics, a producer configured with `acks=all` and idempotence,
   and the event contract (`PaymentEvent`, a sealed interface of five records). `KafkaRoundTripIT`
   round-trips an event through a real broker.
-- **The outbox writes; nothing publishes yet.** Creating, authorising, failing or capturing a payment
-  writes its event into `outbox_events` in the same transaction as the change. There is no Kafka call
-  anywhere on that path, so the broker being down can't fail a payment. With Kafka stopped, five
-  payments and a capture all succeeded and left 11 unpublished rows. The publisher that drains them is
-  next. Watch them accumulate:
+- **The outbox.** Creating, authorising, failing or capturing a payment writes its event into
+  `outbox_events` in the same transaction as the change. There is no Kafka call anywhere on that path,
+  so the broker being down can't fail a payment.
+- **The publisher.** Every instance polls every 500ms, locks up to 100 unpublished rows with
+  `FOR UPDATE SKIP LOCKED`, sends each to its topic keyed by payment id, and marks it published.
+  Instances take different rows and never wait for each other. A failed send records `attempts` and
+  `last_error`, stops the batch, and backs off from 1s up to 30s. Delivery is **at-least-once**: a
+  crash between sending and marking sends the event again, and consumers must deduplicate on
+  `eventId`.
+- **What was shown on the real stack:** with Kafka stopped, payments kept succeeding and the backlog
+  grew; restarted, it drained within seconds. With two instances and a 2,000-event backlog, they split
+  it 902 and 1,098, drained it in about 6s, and Kafka held 2,222 messages with 2,222 distinct event ids,
+  so none was published twice.
+- **Watch it:** outbox depth is the leading indicator that publishing has stalled, because payments
+  keep succeeding while it grows.
 
   ```bash
-  docker exec dpp-postgres psql -U payments -d payments -c "SELECT event_type, count(*) FILTER (WHERE published_at IS NULL) AS unpublished FROM outbox_events GROUP BY 1"
+  curl http://localhost:8080/actuator/metrics/outbox.unpublished
+  curl http://localhost:8080/actuator/metrics/outbox.oldest.unpublished.age
   ```
+- **Ordering, honestly:** one payment's events are *published* in order, even across instances. But
+  each event type has its own topic, and Kafka orders only within a partition of one topic. So a
+  consumer reading `payment.captured` and `payment.refunded` gets no order *between* them, whatever the
+  key.
 
 Every error is an RFC 7807 `application/problem+json` body. The full API is at
 <http://localhost:8080/swagger-ui.html>. On Windows PowerShell, `curl` is an alias for
@@ -477,8 +493,8 @@ plus a deterministic twin that forces the stale read.
   still returns `501` for `/capture`, `/refund` and `/control/reset`.
 - **An attempt row keeps only its last call's outcome.** Since retries share a row, the outcomes of
   earlier failed calls are in the logs, not the table.
-- **Events are recorded but not published, and there's no ledger.** The outbox fills with every
-  payment's events, but nothing sends them to Kafka yet and nothing consumes them. A refund records no
+- **Events are published but nothing consumes them, and there's no ledger.** Published rows are never
+  deleted yet, so the outbox table only grows. A refund records no
   event either: `payment.refunded` means confirmed, and refunds only reach `REFUND_PENDING`.
   `GET /payments/{id}/ledger` returns `501`, and `ledger-service` is a placeholder with no runnable
   logic.
@@ -505,7 +521,7 @@ plus a deterministic twin that forces the stale read.
 | 1 | Payment lifecycle, state machine, PostgreSQL, OpenAPI, Docker | Done |
 | 2 | Idempotency, unique constraints, optimistic locking, concurrency tests | **In progress**: idempotent create and concurrent capture done; required key and expiry sweep next |
 | 3 | Processor simulator, timeouts, retry, circuit breaker, bulkhead (`v0.1`) | Done, tagged `v0.1`. Reconciliation of unknown outcomes deferred |
-| 4 | Kafka, transactional outbox, ledger service, idempotent consumers (`v0.2`) | **In progress**: broker, topics, producer config, event contract and outbox writes done; the publisher next |
+| 4 | Kafka, transactional outbox, ledger service, idempotent consumers (`v0.2`) | **In progress**: broker, topics, producer config, event contract, outbox and multi-instance publisher done; the ledger consumer next |
 | 5 | Redis cache and idempotency acceleration, measured | Not started |
 | 6 | OpenTelemetry, Prometheus, Grafana, structured logging | Not started |
 | 7 | Kubernetes, Helm, probes, HPA scaling experiments | Not started |
