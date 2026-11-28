@@ -94,6 +94,16 @@
       <artifactId>spring-kafka</artifactId>
     </dependency>
 
+    <!-- /actuator/prometheus. application.yml has listed the endpoint since the first commit, but
+         without this registry it didn't exist. Spring Boot binds the Kafka producer's own metrics
+         (kafka_producer_record_error_total and the rest) to Micrometer automatically; this makes
+         them scrapeable. Dashboards and alerts on them are Phase 6. -->
+    <dependency>
+      <groupId>io.micrometer</groupId>
+      <artifactId>micrometer-registry-prometheus</artifactId>
+      <scope>runtime</scope>
+    </dependency>
+
     <!-- No Lombok anywhere in this repository. Java 21 records cover the DTO/event cases, and
          @Data on a JPA entity generates equals/hashCode over mutable fields, which is a real bug
          in a system that puts entities in collections. -->
