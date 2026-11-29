@@ -27,6 +27,8 @@ import org.apache.kafka.clients.consumer.ConsumerConfig;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.apache.kafka.clients.consumer.KafkaConsumer;
 import org.apache.kafka.common.serialization.StringDeserializer;
+import org.apache.kafka.common.utils.Utils;
+import java.nio.charset.StandardCharsets;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -123,6 +125,84 @@ class OutboxPublisherIT {
             assertThat(received.key()).isEqualTo(sent.paymentId().toString());
             assertThat(objectMapper.readValue(received.value(), PaymentEvent.PaymentCreated.class)).isEqualTo(sent);
         }
+    }
+
+    /**
+     * The partition assignment, pinned. Within each topic one payment's events share a partition,
+     * picked by Kafka's default partitioner from the key: murmur2(key bytes) mod partition count.
+     * Same key and same count in every topic means the same partition number in each - but they
+     * are three different partitions, and nothing orders one against another.
+     */
+    @Test
+    void aPaymentsEventsShareAPartitionNumberInEveryTopicPickedByItsKey() throws Exception {
+        UUID payment = UUID.randomUUID();
+        PaymentEvent createdEvent = record(created(payment));
+        Thread.sleep(5);
+        PaymentEvent authorizedEvent = record(new PaymentEvent.PaymentAuthorized(
+                UUID.randomUUID(), payment, Instant.now(), "m-1", 12500, "INR", "auth_1"));
+        Thread.sleep(5);
+        PaymentEvent capturedEvent = record(new PaymentEvent.PaymentCaptured(
+                UUID.randomUUID(), payment, Instant.now(), "m-1", 12500, "INR"));
+        while (publisher.publishBatch().published() > 0) {
+            // the ordering rule frees one event per payment per batch
+        }
+
+        int expected = Utils.toPositive(Utils.murmur2(payment.toString().getBytes(StandardCharsets.UTF_8))) % 3;
+        assertThat(consumeAll(PaymentEvents.PAYMENT_CREATED).get(createdEvent.eventId().toString()).partition())
+                .isEqualTo(expected);
+        assertThat(consumeAll(PaymentEvents.PAYMENT_AUTHORIZED).get(authorizedEvent.eventId().toString()).partition())
+                .isEqualTo(expected);
+        assertThat(consumeAll(PaymentEvents.PAYMENT_CAPTURED).get(capturedEvent.eventId().toString()).partition())
+                .isEqualTo(expected);
+    }
+
+    @Test
+    void differentPaymentsSpreadAcrossPartitionsSoNothingOrdersThemAgainstEachOther() {
+        for (int i = 0; i < 30; i++) {
+            record(created(UUID.randomUUID()));
+        }
+        publisher.publishBatch();
+
+        Map<Integer, Long> perPartition = new HashMap<>();
+        for (ConsumerRecord<String, String> r : consumeAllRecords(PaymentEvents.PAYMENT_CREATED)) {
+            int expected = Utils.toPositive(Utils.murmur2(r.key().getBytes(StandardCharsets.UTF_8))) % 3;
+            assertThat(r.partition()).as("partition of key %s", r.key()).isEqualTo(expected);
+            perPartition.merge(r.partition(), 1L, Long::sum);
+        }
+        assertThat(perPartition.keySet()).containsExactlyInAnyOrder(0, 1, 2);
+    }
+
+    @Test
+    void theProducersOwnMetricsShowSendsAndNoRecordErrors() {
+        // Prime the producer so its metrics exist, then measure the change: the producer is shared
+        // by the whole Spring context, and the poison-row test's sends to a missing topic are real
+        // record errors. The counter is cumulative, so "zero" means "this traffic added none".
+        record(created(UUID.randomUUID()));
+        publisher.publishBatch();
+        double sendsBefore = total("kafka.producer.record.send.total");
+        double errorsBefore = total("kafka.producer.record.error.total");
+
+        for (int i = 0; i < 5; i++) {
+            record(created(UUID.randomUUID()));
+        }
+        assertThat(publisher.publishBatch().published()).isEqualTo(5);
+
+        // Bound by Spring Boot from the Kafka client's own metrics; on /actuator/prometheus as
+        // kafka_producer_record_send_total and kafka_producer_record_error_total.
+        assertThat(total("kafka.producer.record.send.total") - sendsBefore).isEqualTo(5.0);
+        assertThat(total("kafka.producer.record.error.total") - errorsBefore).isZero();
+    }
+
+    private double total(String meterName) {
+        List<io.micrometer.core.instrument.Meter> found = meters.find(meterName).meters().stream().toList();
+        assertThat(found).as("meter %s is registered", meterName).isNotEmpty();
+        double sum = 0;
+        for (io.micrometer.core.instrument.Meter meter : found) {
+            for (io.micrometer.core.instrument.Measurement m : meter.measure()) {
+                sum += m.getValue();
+            }
+        }
+        return sum;
     }
 
     @Test
