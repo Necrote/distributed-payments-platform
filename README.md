@@ -143,10 +143,46 @@ mistyped topic name fails at the producer instead of quietly creating a topic no
   curl http://localhost:8080/actuator/metrics/outbox.unpublished
   curl http://localhost:8080/actuator/metrics/outbox.oldest.unpublished.age
   ```
-- **Ordering, honestly:** one payment's events are *published* in order, even across instances. But
-  each event type has its own topic, and Kafka orders only within a partition of one topic. So a
-  consumer reading `payment.captured` and `payment.refunded` gets no order *between* them, whatever the
-  key.
+- **Ordering, precisely.** "Kafka preserves order" is false as stated. Kafka preserves order *within a
+  partition*, and that is why the key is the payment id. What that buys, and what it doesn't:
+  - **Within a partition, order holds.** The key picks the partition (murmur2 of the key, modulo the
+    partition count), so within one topic all of a payment's events are in one partition, in the order
+    they were published. The publisher publishes them in order, even across instances.
+  - **Not across topics.** Each event type has its own topic. With the same key and the same partition
+    count, a payment lands in the same partition *number* in every topic. Those are still different
+    partitions, though, and nothing orders one against another: a consumer of `payment.captured` and
+    `payment.refunded` can see them in either order.
+  - **Not across payments.** Different payments are in different partitions. Nothing may depend on
+    one payment's events arriving before another's.
+
+  Shown on the real stack, with 6 payments created and captured, each payment's three events were all
+  in one partition number:
+
+  ```bash
+  for t in payment.created payment.authorized payment.captured; do
+    MSYS_NO_PATHCONV=1 docker exec dpp-kafka /opt/kafka/bin/kafka-console-consumer.sh \
+      --bootstrap-server localhost:9092 --topic $t --from-beginning --timeout-ms 8000 \
+      --property print.partition=true --property print.key=true --property print.value=false \
+      | grep <payment-id>
+  done
+  # Partition:1 815cc494-...   (created)
+  # Partition:1 815cc494-...   (authorized)
+  # Partition:1 815cc494-...   (captured)
+  # 6655e98e-... was Partition:0 in all three
+  ```
+
+  Over the whole of `payment.created` (1,117 messages), the payments split 398 / 371 / 348 across
+  partitions 0, 1 and 2. `OutboxPublisherIT` pins the same thing: it computes the partition from the
+  key and checks it in every topic.
+- **Producer metrics** are at `/actuator/prometheus`. Spring Boot binds the Kafka client's own
+  metrics. After those 6 payments:
+  `kafka_producer_record_send_total 18.0`, `kafka_producer_record_error_total 0.0`,
+  `kafka_producer_record_retry_total 0.0`.
+  The error counter is cumulative per producer, so alert on its rate, not on whether it is zero.
+
+  ```bash
+  curl -s localhost:8080/actuator/prometheus | grep -E '^kafka_producer_record_(send|error|retry)_total'
+  ```
 
 Every error is an RFC 7807 `application/problem+json` body. The full API is at
 <http://localhost:8080/swagger-ui.html>. On Windows PowerShell, `curl` is an alias for
