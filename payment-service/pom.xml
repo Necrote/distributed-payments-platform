@@ -134,6 +134,14 @@
       <artifactId>kafka</artifactId>
       <scope>test</scope>
     </dependency>
+    <!-- Waiting on something asynchronous - a scheduled publisher, a broker coming back - is a
+         condition polled until a deadline, never a Thread.sleep guessed long enough. Version
+         managed by the Spring Boot parent. -->
+    <dependency>
+      <groupId>org.awaitility</groupId>
+      <artifactId>awaitility</artifactId>
+      <scope>test</scope>
+    </dependency>
   </dependencies>
 
   <build>
