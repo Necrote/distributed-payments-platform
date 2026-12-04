@@ -188,8 +188,27 @@ Every error is an RFC 7807 `application/problem+json` body. The full API is at
 <http://localhost:8080/swagger-ui.html>. On Windows PowerShell, `curl` is an alias for
 `Invoke-WebRequest`. Use `curl.exe` or Git Bash instead.
 
-Run the tests (unit tests plus integration tests against a throwaway PostgreSQL via Testcontainers;
-needs Docker and JDK 21): `cd payment-service && mvn verify`. Tear down with `docker compose down -v`.
+Run the tests (unit tests plus integration tests against a throwaway PostgreSQL and Kafka via
+Testcontainers; needs Docker and JDK 21): `cd payment-service && mvn verify`. Tear down with
+`docker compose down -v`.
+
+**Phase 4 in `mvn verify`.** `PaymentEventsEndToEndIT` runs the whole path with nothing called by
+hand: payments are created over HTTP, the scheduled publisher drains the outbox, and a plain consumer
+reads the topics.
+- **Publish:** a created-then-captured payment's three events arrive on their topics, keyed by
+  payment id, each with its payload, and each outbox row is marked published.
+- **Redelivery:** with `published_at` set back to null, which is the state a crash between send and
+  commit leaves, the event goes again as an identical message.
+- **Outage:** with the broker frozen by `docker pause`, payments keep succeeding, and the outbox
+  fills to 20 events while the publisher fails and backs off. Unpaused, all 20 arrive. Every run so
+  far has delivered **21 messages for 20 events**: the send in flight when the broker froze timed
+  out, then landed anyway when the broker woke, and the outbox sent it again. The test allows that
+  duplicate and requires it to be the same message.
+
+Every wait is Awaitility polling up to 90s, never a sleep, and every consumer reads from `earliest`
+in a fresh group. The class closes its Spring context when it finishes (`@DirtiesContext`), and
+`@Testcontainers` is declared first so Spring shuts down before the containers stop. The first run
+had neither, and the cached context's scheduler kept polling a stopped PostgreSQL.
 
 ## Architecture
 
@@ -413,8 +432,9 @@ forced, but `NORMAL` declines about 5% on purpose: a `201` with `"status":"FAILE
 | Connection refused or broken | Up to 3 attempts inside a total deadline, backoff with jitter, same request id every time, one attempt row with the calls counted | `PaymentAuthorizerTest`, `PaymentControllerIT` |
 | Processor down, or mostly failing | After 10 failed calls (50% of a 20-call window) the breaker opens: `503` in milliseconds, nothing created. It probes itself after 10s | `CircuitBreakerIT.theFullLifecycle`, [ADR-008](docs/adr/0008-processor-resilience.md) |
 | A realistic 5% error rate | The breaker stays closed: zero trips in 100,000 simulated calls, and none in 200 real payments | `CircuitBreakerIT.productionThresholdsIgnore5PercentNoiseButOpenOnARealOutage` |
-| Kafka down | Payments still succeed; the outbox drains when the broker returns                | *Phase 4* |
-| Duplicate Kafka delivery | `processed_events` makes the second delivery a no-op                             | *Phase 4* |
+| Kafka down | Payments still succeed (each under 2s with the broker frozen), the outbox fills, the publisher records failed attempts and backs off; resumed, the backlog drains and every event arrives | `PaymentEventsEndToEndIT.withTheBrokerPausedPaymentsKeepSucceedingAndTheBacklogDrainsWhenItReturns` |
+| Event sent twice (crash between send and mark, or a send that timed out but landed) | The copy is the same message: same event id, key, partition and payload, so it can be dropped on the event id | `PaymentEventsEndToEndIT.aCrashBetweenSendAndMarkSendsTheEventAgainAsTheSameMessage` |
+| Duplicate Kafka delivery, at the consumer | `processed_events` makes the second delivery a no-op                             | *Phase 4: the ledger isn't built* |
 | Redis down | Correct, just slower, the cache is never the source of truth                     | *Phase 5* |
 | Connection pool exhausted | Reproduced deliberately, measured, then fixed                                    | *Phase 8* |
 
@@ -508,7 +528,7 @@ plus a deterministic twin that forces the stale read.
   settable failure rate), `DUPLICATE_RESPONSE` and `OUTAGE`, and answers a repeated request id with its
   original answer.
 - Uniform RFC 7807 errors; OpenAPI/Swagger UI generated from the controllers.
-- CI on every push: unit tests and Testcontainers integration tests against a real PostgreSQL,
+- CI on every push: unit tests and Testcontainers integration tests against a real PostgreSQL and Kafka,
   plus a PIT mutation-score gate set from a measured score. See [Testing](#testing).
 - Multi-stage Docker image (JRE-only Alpine runtime, non-root user) and `docker compose up`.
 
