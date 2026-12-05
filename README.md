@@ -22,8 +22,9 @@ Java 21 · Spring Boot 3 · PostgreSQL · Kafka · Redis · Kubernetes · Resili
 
 ## What problem does this solve?
 
-Taking a payment is easy. Taking it **exactly once** is the hard part, and it stays hard because
-every interesting failure happens between two systems rather than inside one:
+Taking a payment is easy. Making each payment have **exactly-once business effects** (one charge,
+one ledger posting) however often a request is retried or a message redelivered is the hard part.
+It stays hard because every interesting failure happens between two systems rather than inside one:
 
 - the client's HTTP request times out and it retries — did the first attempt charge the card?
 - the database commit succeeds and the Kafka publish fails — the payment says `AUTHORIZED` and no
@@ -250,9 +251,12 @@ flowchart LR
   the check fast; only the constraint makes it *true* under concurrency.
 - **The state change and its event are written in one transaction** (transactional outbox), because
   `save(); kafka.send();` is two operations that can half-succeed.
-- **Delivery is at-least-once; the business effect is exactly-once.** The broker is allowed to
-  redeliver; the consumer records `event_id` in the same transaction as its writes, so a replay posts
-  nothing. This project never claims exactly-once delivery, because nothing has it.
+- **At-least-once delivery, idempotent processing, exactly-once business effects.** The broker is
+  allowed to redeliver; the consumer records `event_id` in the same transaction as its writes, so a
+  replay posts nothing. Delivery itself is never claimed to be better than at-least-once, because
+  nothing's is. See [Delivery semantics](#delivery-semantics).
+- **The transactional outbox and the semantics have ADRs:**
+  [ADR-005](docs/adr/0005-transactional-outbox.md) and [ADR-007](docs/adr/0007-at-least-once-messaging.md).
 - **Money is a `long` of minor currency units plus a currency code.** `12500 INR` is ₹125.00. There
   is no floating point anywhere near an amount.
 
@@ -446,6 +450,50 @@ a short window a payment can be `CAPTURED` while the ledger has not posted yet. 
 choice, not a defect, and the API is honest about it; the ledger endpoint can legitimately return
 "not posted yet". The alternative, a distributed transaction across both services, trades a
 significant amount of availability for a guarantee this domain does not need.
+
+## Delivery semantics
+
+Three different claims, and each one is true for its own reason.
+[ADR-007](docs/adr/0007-at-least-once-messaging.md) has the full argument.
+
+**1. At-least-once delivery.** Every event reaches Kafka one or more times, never zero.
+- **Why it's at least once:** the event is written in the same transaction as the payment change
+  ([ADR-005](docs/adr/0005-transactional-outbox.md)). The publisher keeps resending it until the
+  broker acknowledges it, and consumers commit their offset only after their work commits.
+- **Why it can be more than once:**
+  - Sending and marking the row published are two steps. A crash between them resends.
+  - A send that times out may already have arrived. The sender can't tell, so it resends.
+  - Not a theory: the outage test gets **21 messages for 20 events** on every run.
+
+**2. Idempotent processing.** Handling the same event twice changes nothing.
+- **Why:** the event id is generated once, when the outbox row is written, and every copy carries
+  it. The consumer inserts that id into `processed_events` in the same transaction as its effect,
+  *first*. A second copy hits the primary key, rolls back, posts nothing, and is acknowledged.
+- **Backstop:** `UNIQUE (event_id, account, direction)` on `ledger_entries` stops one event posting a
+  line twice even if that check is skipped.
+
+**3. Exactly-once business effects.** One capture produces one ledger posting.
+- **Why:** it's the product of the two above. At-least-once delivery means nothing is lost, and
+  idempotent processing means nothing is doubled.
+- **The same shape is used at every boundary,** always enforced by a database constraint, never a
+  cache:
+  - The HTTP edge: `Idempotency-Key`, [ADR-004](docs/adr/0004-idempotency-keys.md).
+  - The processor call: one request id reused on every retry,
+    [ADR-008](docs/adr/0008-processor-resilience.md).
+
+**What's real today:**
+- The producer side is built and tested: resends, a stable event id, and the same message on every
+  copy.
+- The HTTP edge and the processor call are built and tested.
+- **The ledger consumer isn't built.** Its tables are drafted in the schema, and until it exists and
+  has a test that delivers the same event twice and gets one posting, the Kafka half of claim 3 is a
+  design, not a result.
+
+**What this project never claims** is that a message is *delivered* only once. A sender that gets no acknowledgement
+can't tell a lost message from a lost acknowledgement. It can resend and risk a duplicate, or not and
+risk a loss. Kafka's own transactional guarantee is real, but it covers writes *within Kafka*. It
+doesn't include our PostgreSQL commit, and it can't recognise the outbox's resend, which is a
+second message as far as Kafka is concerned.
 
 ## Testing
 
