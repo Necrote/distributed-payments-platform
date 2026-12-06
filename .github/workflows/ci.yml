@@ -86,6 +86,24 @@ jobs:
           path: payment-service/target/pit-reports/
 
   # -------------------------------------------------------------------------------------------
+  # The words matter (Day 24). The README may say "exactly-once" only as "exactly-once business
+  # effects": delivery is at-least-once and nothing's is better, and the claim the system makes is
+  # about outcomes. A check rather than a promise, so a later edit can't quietly reintroduce it.
+  # Deliberately strict: a phrase split across a line break fails too - reword it, don't wrap it.
+  # -------------------------------------------------------------------------------------------
+  wording:
+    name: README says exactly-once only about business effects
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: No bare exactly-once
+        run: |
+          if grep -niP 'exactly[- ]once(?![*_ ]*business effects)' README.md; then
+            echo "::error file=README.md::'exactly-once' without 'business effects' after it (see ADR-007)"
+            exit 1
+          fi
+
+  # -------------------------------------------------------------------------------------------
   # Phase 8 (Day 60): a Gatling smoke run on every push, with a low, MEASURED assertion so it
   # catches a performance regression rather than decorating the pipeline. Do not add this until
   # docs/performance/baseline.md contains real numbers to regress against.
