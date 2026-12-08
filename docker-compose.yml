@@ -2,7 +2,7 @@
 #
 # Phase 1-3 (PostgreSQL + payment-service + processor-simulator):  docker compose up -d --build
 # PostgreSQL only, run the service from IDE: docker compose up -d postgres
-# Phase 4 adds Kafka:                  docker compose --profile phase4 up -d
+# Phase 4 adds Kafka:                  docker compose --profile phase4 up -d   (kafka-init creates the topics)
 # Phase 5 adds Redis:                  docker compose --profile phase5 up -d
 # Everything at once:                  docker compose --profile phase4 --profile phase5 up -d
 #
@@ -60,6 +60,9 @@ services:
       PAYMENTS_DB_PASSWORD: payments
       # Inside this network the processor is `processor-simulator`; localhost would be this container.
       PROCESSOR_BASE_URL: http://processor-simulator:8081
+      # The INTERNAL listener. localhost:29092 is advertised for the host; from inside this network
+      # it connects to the broker, is told to use localhost:29092, and then times out on metadata.
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
     ports:
       - "8080:8080"
     healthcheck:
@@ -129,6 +132,32 @@ services:
       interval: 10s
       timeout: 5s
       retries: 10
+
+  # ------------------------------------------------------------------------------------------
+  # Phase 4: creates the topics, then exits. Auto-creation is off on the broker on purpose: a typo
+  # in a topic name should fail loudly at the producer, not quietly create a topic nobody reads.
+  # So every topic is declared here, with its partition count, and this list is the inventory.
+  # --if-not-exists makes it safe to run on every `up`. Three partitions: enough to make keys and
+  # ordering visible, few enough to reason about; events are keyed by paymentId, so one payment's
+  # events stay in order on one partition. Replication factor 1, because there is one broker.
+  # ------------------------------------------------------------------------------------------
+  kafka-init:
+    image: apache/kafka:3.8.0
+    container_name: dpp-kafka-init
+    profiles: ["phase4"]
+    depends_on:
+      kafka:
+        condition: service_healthy
+    restart: "no"
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        set -e
+        for topic in payment.created payment.authorized payment.captured payment.failed payment.refunded ledger.posted; do
+          /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --create --if-not-exists \
+            --topic "$$topic" --partitions 3 --replication-factor 1
+        done
+        /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --list
 
   # ------------------------------------------------------------------------------------------
   # ENABLE IN PHASE 5 (Week 6, Day 31):  docker compose --profile phase5 up -d

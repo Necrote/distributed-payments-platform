@@ -9,6 +9,11 @@ payments:
     read-timeout: 1s
     # The same shape as production, scaled down: a read timeout leaves no room for a retry.
     total-deadline: 2s
+  outbox:
+    publisher:
+      # Off: tests that look at unpublished rows mustn't race a timer. OutboxPublisherIT calls the
+      # publisher directly.
+      enabled: false
 
 resilience4j:
   timelimiter:

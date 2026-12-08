@@ -7,11 +7,14 @@ Java 21 · Spring Boot 3 · PostgreSQL · Kafka · Redis · Kubernetes · Resili
 
 [![ci](https://github.com/Necrote/distributed-payments-platform/actions/workflows/ci.yml/badge.svg)](https://github.com/Necrote/distributed-payments-platform/actions/workflows/ci.yml)
 
-> **Status: Phase 3 in progress.** `payment-service` runs end to end in Docker: create, fetch,
-> capture and refund through an enforced state machine, on PostgreSQL, tested in CI against a real
-> PostgreSQL. `POST /payments` is idempotent, and it authorises each new payment with the
+> **Status: Phase 4 started (`v0.1` tagged).** `payment-service` runs end to end in Docker: create,
+> fetch, capture and refund through an enforced state machine, on PostgreSQL, tested in CI against a
+> real PostgreSQL. `POST /payments` is idempotent, and it authorises each new payment with the
 > processor simulator, with bounded latency, bounded retries, a circuit breaker and a bulkhead,
-> recording every attempt. **Reconciliation, Kafka and the ledger are not built yet.**
+> recording every attempt. Every state change other services care about records its event in a
+> transactional outbox, in the same transaction, so payments succeed with Kafka down; a publisher
+> drains it to Kafka from every instance at once. **Nothing consumes the events yet: the ledger and
+> reconciliation are not built.**
 > The rest of this README describes the target design; [the roadmap](#roadmap-and-honest-status)
 > says exactly which parts are real today.
 
@@ -19,8 +22,9 @@ Java 21 · Spring Boot 3 · PostgreSQL · Kafka · Redis · Kubernetes · Resili
 
 ## What problem does this solve?
 
-Taking a payment is easy. Taking it **exactly once** is the hard part, and it stays hard because
-every interesting failure happens between two systems rather than inside one:
+Taking a payment is easy. Making each payment have **exactly-once business effects** (one charge,
+one ledger posting) however often a request is retried or a message redelivered is the hard part.
+It stays hard because every interesting failure happens between two systems rather than inside one:
 
 - the client's HTTP request times out and it retries — did the first attempt charge the card?
 - the database commit succeeds and the Kafka publish fails — the payment says `AUTHORIZED` and no
@@ -99,12 +103,113 @@ curl -X POST http://localhost:8080/payments -H 'Content-Type: application/json' 
 To make the processor misbehave on purpose - slow, failing, duplicating, down - see
 [Failure handling](#failure-handling): one curl per failure mode.
 
+### Kafka (Phase 4, in progress)
+
+```bash
+docker compose --profile phase4 up -d --wait    # adds the broker; kafka-init creates the topics and exits
+docker exec dpp-kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list
+```
+
+Six topics, created explicitly because auto-creation is off on purpose: `payment.created`,
+`payment.authorized`, `payment.captured`, `payment.failed`, `payment.refunded`, `ledger.posted`. A
+mistyped topic name fails at the producer instead of quietly creating a topic nobody reads.
+
+- **Two listeners, and the wrong one hangs.** From your machine (IDE, tests) the broker is
+  `localhost:29092`. From inside the compose network it's `kafka:9092`. Point a container at
+  `kafka:29092` and it connects, is told to use `localhost:29092`, and then hangs on metadata with no
+  error. That was reproduced: `kafka:9092` listed the topics in 3s, and `kafka:29092` was still hanging
+  at 40s.
+- **On Windows Git Bash**, prefix `docker exec` commands with `MSYS_NO_PATHCONV=1`, or Git Bash rewrites
+  `/opt/kafka/...` into a Windows path and the command isn't found.
+- **What exists today:** the broker, the topics, a producer configured with `acks=all` and idempotence,
+  and the event contract (`PaymentEvent`, a sealed interface of five records). `KafkaRoundTripIT`
+  round-trips an event through a real broker.
+- **The outbox.** Creating, authorising, failing or capturing a payment writes its event into
+  `outbox_events` in the same transaction as the change. There is no Kafka call anywhere on that path,
+  so the broker being down can't fail a payment.
+- **The publisher.** Every instance polls every 500ms, locks up to 100 unpublished rows with
+  `FOR UPDATE SKIP LOCKED`, sends each to its topic keyed by payment id, and marks it published.
+  Instances take different rows and never wait for each other. A failed send records `attempts` and
+  `last_error`, stops the batch, and backs off from 1s up to 30s. Delivery is **at-least-once**: a
+  crash between sending and marking sends the event again, and consumers must deduplicate on
+  `eventId`.
+- **What was shown on the real stack:** with Kafka stopped, payments kept succeeding and the backlog
+  grew; restarted, it drained within seconds. With two instances and a 2,000-event backlog, they split
+  it 902 and 1,098, drained it in about 6s, and Kafka held 2,222 messages with 2,222 distinct event ids,
+  so none was published twice.
+- **Watch it:** outbox depth is the leading indicator that publishing has stalled, because payments
+  keep succeeding while it grows.
+
+  ```bash
+  curl http://localhost:8080/actuator/metrics/outbox.unpublished
+  curl http://localhost:8080/actuator/metrics/outbox.oldest.unpublished.age
+  ```
+- **Ordering, precisely.** "Kafka preserves order" is false as stated. Kafka preserves order *within a
+  partition*, and that is why the key is the payment id. What that buys, and what it doesn't:
+  - **Within a partition, order holds.** The key picks the partition (murmur2 of the key, modulo the
+    partition count), so within one topic all of a payment's events are in one partition, in the order
+    they were published. The publisher publishes them in order, even across instances.
+  - **Not across topics.** Each event type has its own topic. With the same key and the same partition
+    count, a payment lands in the same partition *number* in every topic. Those are still different
+    partitions, though, and nothing orders one against another: a consumer of `payment.captured` and
+    `payment.refunded` can see them in either order.
+  - **Not across payments.** Different payments are in different partitions. Nothing may depend on
+    one payment's events arriving before another's.
+
+  Shown on the real stack, with 6 payments created and captured, each payment's three events were all
+  in one partition number:
+
+  ```bash
+  for t in payment.created payment.authorized payment.captured; do
+    MSYS_NO_PATHCONV=1 docker exec dpp-kafka /opt/kafka/bin/kafka-console-consumer.sh \
+      --bootstrap-server localhost:9092 --topic $t --from-beginning --timeout-ms 8000 \
+      --property print.partition=true --property print.key=true --property print.value=false \
+      | grep <payment-id>
+  done
+  # Partition:1 815cc494-...   (created)
+  # Partition:1 815cc494-...   (authorized)
+  # Partition:1 815cc494-...   (captured)
+  # 6655e98e-... was Partition:0 in all three
+  ```
+
+  Over the whole of `payment.created` (1,117 messages), the payments split 398 / 371 / 348 across
+  partitions 0, 1 and 2. `OutboxPublisherIT` pins the same thing: it computes the partition from the
+  key and checks it in every topic.
+- **Producer metrics** are at `/actuator/prometheus`. Spring Boot binds the Kafka client's own
+  metrics. After those 6 payments:
+  `kafka_producer_record_send_total 18.0`, `kafka_producer_record_error_total 0.0`,
+  `kafka_producer_record_retry_total 0.0`.
+  The error counter is cumulative per producer, so alert on its rate, not on whether it is zero.
+
+  ```bash
+  curl -s localhost:8080/actuator/prometheus | grep -E '^kafka_producer_record_(send|error|retry)_total'
+  ```
+
 Every error is an RFC 7807 `application/problem+json` body. The full API is at
 <http://localhost:8080/swagger-ui.html>. On Windows PowerShell, `curl` is an alias for
 `Invoke-WebRequest`. Use `curl.exe` or Git Bash instead.
 
-Run the tests (unit tests plus integration tests against a throwaway PostgreSQL via Testcontainers;
-needs Docker and JDK 21): `cd payment-service && mvn verify`. Tear down with `docker compose down -v`.
+Run the tests (unit tests plus integration tests against a throwaway PostgreSQL and Kafka via
+Testcontainers; needs Docker and JDK 21): `cd payment-service && mvn verify`. Tear down with
+`docker compose down -v`.
+
+**Phase 4 in `mvn verify`.** `PaymentEventsEndToEndIT` runs the whole path with nothing called by
+hand: payments are created over HTTP, the scheduled publisher drains the outbox, and a plain consumer
+reads the topics.
+- **Publish:** a created-then-captured payment's three events arrive on their topics, keyed by
+  payment id, each with its payload, and each outbox row is marked published.
+- **Redelivery:** with `published_at` set back to null, which is the state a crash between send and
+  commit leaves, the event goes again as an identical message.
+- **Outage:** with the broker frozen by `docker pause`, payments keep succeeding, and the outbox
+  fills to 20 events while the publisher fails and backs off. Unpaused, all 20 arrive. Every run so
+  far has delivered **21 messages for 20 events**: the send in flight when the broker froze timed
+  out, then landed anyway when the broker woke, and the outbox sent it again. The test allows that
+  duplicate and requires it to be the same message.
+
+Every wait is Awaitility polling up to 90s, never a sleep, and every consumer reads from `earliest`
+in a fresh group. The class closes its Spring context when it finishes (`@DirtiesContext`), and
+`@Testcontainers` is declared first so Spring shuts down before the containers stop. The first run
+had neither, and the cached context's scheduler kept polling a stopped PostgreSQL.
 
 ## Architecture
 
@@ -146,9 +251,12 @@ flowchart LR
   the check fast; only the constraint makes it *true* under concurrency.
 - **The state change and its event are written in one transaction** (transactional outbox), because
   `save(); kafka.send();` is two operations that can half-succeed.
-- **Delivery is at-least-once; the business effect is exactly-once.** The broker is allowed to
-  redeliver; the consumer records `event_id` in the same transaction as its writes, so a replay posts
-  nothing. This project never claims exactly-once delivery, because nothing has it.
+- **At-least-once delivery, idempotent processing, exactly-once business effects.** The broker is
+  allowed to redeliver; the consumer records `event_id` in the same transaction as its writes, so a
+  replay posts nothing. Delivery itself is never claimed to be better than at-least-once, because
+  nothing's is. See [Delivery semantics](#delivery-semantics).
+- **The transactional outbox and the semantics have ADRs:**
+  [ADR-005](docs/adr/0005-transactional-outbox.md) and [ADR-007](docs/adr/0007-at-least-once-messaging.md).
 - **Money is a `long` of minor currency units plus a currency code.** `12500 INR` is ₹125.00. There
   is no floating point anywhere near an amount.
 
@@ -328,8 +436,9 @@ forced, but `NORMAL` declines about 5% on purpose: a `201` with `"status":"FAILE
 | Connection refused or broken | Up to 3 attempts inside a total deadline, backoff with jitter, same request id every time, one attempt row with the calls counted | `PaymentAuthorizerTest`, `PaymentControllerIT` |
 | Processor down, or mostly failing | After 10 failed calls (50% of a 20-call window) the breaker opens: `503` in milliseconds, nothing created. It probes itself after 10s | `CircuitBreakerIT.theFullLifecycle`, [ADR-008](docs/adr/0008-processor-resilience.md) |
 | A realistic 5% error rate | The breaker stays closed: zero trips in 100,000 simulated calls, and none in 200 real payments | `CircuitBreakerIT.productionThresholdsIgnore5PercentNoiseButOpenOnARealOutage` |
-| Kafka down | Payments still succeed; the outbox drains when the broker returns                | *Phase 4* |
-| Duplicate Kafka delivery | `processed_events` makes the second delivery a no-op                             | *Phase 4* |
+| Kafka down | Payments still succeed (each under 2s with the broker frozen), the outbox fills, the publisher records failed attempts and backs off; resumed, the backlog drains and every event arrives | `PaymentEventsEndToEndIT.withTheBrokerPausedPaymentsKeepSucceedingAndTheBacklogDrainsWhenItReturns` |
+| Event sent twice (crash between send and mark, or a send that timed out but landed) | The copy is the same message: same event id, key, partition and payload, so it can be dropped on the event id | `PaymentEventsEndToEndIT.aCrashBetweenSendAndMarkSendsTheEventAgainAsTheSameMessage` |
+| Duplicate Kafka delivery, at the consumer | `processed_events` makes the second delivery a no-op                             | *Phase 4: the ledger isn't built* |
 | Redis down | Correct, just slower, the cache is never the source of truth                     | *Phase 5* |
 | Connection pool exhausted | Reproduced deliberately, measured, then fixed                                    | *Phase 8* |
 
@@ -341,6 +450,50 @@ a short window a payment can be `CAPTURED` while the ledger has not posted yet. 
 choice, not a defect, and the API is honest about it; the ledger endpoint can legitimately return
 "not posted yet". The alternative, a distributed transaction across both services, trades a
 significant amount of availability for a guarantee this domain does not need.
+
+## Delivery semantics
+
+Three different claims, and each one is true for its own reason.
+[ADR-007](docs/adr/0007-at-least-once-messaging.md) has the full argument.
+
+**1. At-least-once delivery.** Every event reaches Kafka one or more times, never zero.
+- **Why it's at least once:** the event is written in the same transaction as the payment change
+  ([ADR-005](docs/adr/0005-transactional-outbox.md)). The publisher keeps resending it until the
+  broker acknowledges it, and consumers commit their offset only after their work commits.
+- **Why it can be more than once:**
+  - Sending and marking the row published are two steps. A crash between them resends.
+  - A send that times out may already have arrived. The sender can't tell, so it resends.
+  - Not a theory: the outage test gets **21 messages for 20 events** on every run.
+
+**2. Idempotent processing.** Handling the same event twice changes nothing.
+- **Why:** the event id is generated once, when the outbox row is written, and every copy carries
+  it. The consumer inserts that id into `processed_events` in the same transaction as its effect,
+  *first*. A second copy hits the primary key, rolls back, posts nothing, and is acknowledged.
+- **Backstop:** `UNIQUE (event_id, account, direction)` on `ledger_entries` stops one event posting a
+  line twice even if that check is skipped.
+
+**3. Exactly-once business effects.** One capture produces one ledger posting.
+- **Why:** it's the product of the two above. At-least-once delivery means nothing is lost, and
+  idempotent processing means nothing is doubled.
+- **The same shape is used at every boundary,** always enforced by a database constraint, never a
+  cache:
+  - The HTTP edge: `Idempotency-Key`, [ADR-004](docs/adr/0004-idempotency-keys.md).
+  - The processor call: one request id reused on every retry,
+    [ADR-008](docs/adr/0008-processor-resilience.md).
+
+**What's real today:**
+- The producer side is built and tested: resends, a stable event id, and the same message on every
+  copy.
+- The HTTP edge and the processor call are built and tested.
+- **The ledger consumer isn't built.** Its tables are drafted in the schema, and until it exists and
+  has a test that delivers the same event twice and gets one posting, the Kafka half of claim 3 is a
+  design, not a result.
+
+**What this project never claims** is that a message is *delivered* only once. A sender that gets no acknowledgement
+can't tell a lost message from a lost acknowledgement. It can resend and risk a duplicate, or not and
+risk a loss. Kafka's own transactional guarantee is real, but it covers writes *within Kafka*. It
+doesn't include our PostgreSQL commit, and it can't recognise the outbox's resend, which is a
+second message as far as Kafka is concerned.
 
 ## Testing
 
@@ -367,7 +520,8 @@ plus a deterministic twin that forces the stale read.
 | 2026-10-30, processor integration | 130 / 156 | 83% | 98% | 87% |
 | 2026-11-02, bounded retries | 158 / 187 | 84% | 96% | 89% |
 | 2026-11-05, circuit breaker | 172 / 202 | 85% | 96% | 90% |
-| 2026-11-13, bulkhead, one attempt per request id | 187 / 217 | **86%** | 96% | 90% |
+| 2026-11-13, bulkhead, one attempt per request id | 187 / 217 | 86% | 96% | 90% |
+| 2026-11-25, transactional outbox | 203 / 223 | **91%** | 97% | 94% |
 
 - **Line coverage moved one point, and mutation score moved eleven.** The `Payment` entity's lines
   were already *executed* by other tests, but nothing asserted on them. Deleting the state-machine
@@ -376,7 +530,7 @@ plus a deterministic twin that forces the stale read.
 - **The gate caught new code.** The processor integration first measured 72%, which failed the build.
   The new authorisation logic only had integration tests, so it got unit tests rather than a lower
   gate.
-- **The CI gate is 86**, the measured whole percentage. PIT rounds before comparing, so a lost kill
+- **The CI gate is 91**, the measured whole percentage. PIT rounds before comparing, so a lost kill
   can pass if the score still rounds to the gate. Disabling `PaymentAuthorizerTest` fails the build.
   That was checked before trusting the gate. The gate goes up as the score does.
 - **What's left:** seven survivors that change no behaviour: `target == null` in
@@ -384,8 +538,8 @@ plus a deterministic twin that forces the stale read.
   `PaymentAuthorizer` (a log condition, Resilience4j's metrics-only `onComplete`, a nanosecond
   boundary on the deadline, and a null check whose mutant ends the same way); and one in
   `IdempotentPaymentCreator` that looks up a null key, finds nothing, and gives the same `503`. The
-  other 23 unkilled mutants are in code only the integration tests reach,
-  mostly `PaymentApplicationService` and `IdempotencyKey`. PIT doesn't run Testcontainers, so that code
+  other 13 unkilled mutants are in code only the integration tests reach,
+  mostly refunds and `IdempotencyKey`. PIT doesn't run Testcontainers, so that code
   is well tested but not mutation-tested. `ProcessorClient` is outside PIT's scope too: it's tested,
   but the score says nothing about it.
 
@@ -422,7 +576,7 @@ plus a deterministic twin that forces the stale read.
   settable failure rate), `DUPLICATE_RESPONSE` and `OUTAGE`, and answers a repeated request id with its
   original answer.
 - Uniform RFC 7807 errors; OpenAPI/Swagger UI generated from the controllers.
-- CI on every push: unit tests and Testcontainers integration tests against a real PostgreSQL,
+- CI on every push: unit tests and Testcontainers integration tests against a real PostgreSQL and Kafka,
   plus a PIT mutation-score gate set from a measured score. See [Testing](#testing).
 - Multi-stage Docker image (JRE-only Alpine runtime, non-root user) and `docker compose up`.
 
@@ -443,8 +597,11 @@ plus a deterministic twin that forces the stale read.
   still returns `501` for `/capture`, `/refund` and `/control/reset`.
 - **An attempt row keeps only its last call's outcome.** Since retries share a row, the outcomes of
   earlier failed calls are in the logs, not the table.
-- **No Kafka, outbox or ledger.** `GET /payments/{id}/ledger` returns `501`. `ledger-service` is a
-  placeholder with no runnable logic.
+- **Events are published but nothing consumes them, and there's no ledger.** Published rows are never
+  deleted yet, so the outbox table only grows. A refund records no
+  event either: `payment.refunded` means confirmed, and refunds only reach `REFUND_PENDING`.
+  `GET /payments/{id}/ledger` returns `501`, and `ledger-service` is a placeholder with no runnable
+  logic.
 - **Concurrency is proven for capture only.** Two simultaneous captures give exactly one `200`
   and one `409`, and the test fails if `@Version` is removed. Refund takes the same path but has
   no race test of its own yet.
@@ -467,8 +624,8 @@ plus a deterministic twin that forces the stale read.
 |---|---|---|
 | 1 | Payment lifecycle, state machine, PostgreSQL, OpenAPI, Docker | Done |
 | 2 | Idempotency, unique constraints, optimistic locking, concurrency tests | **In progress**: idempotent create and concurrent capture done; required key and expiry sweep next |
-| 3 | Processor simulator, timeouts, retry, circuit breaker, bulkhead (`v0.1`) | **In progress**: simulator, authorisation, timeouts, bounded retry, circuit breaker and bulkhead done; ADR-008 in full and the `v0.1` tag next |
-| 4 | Kafka, transactional outbox, ledger service, idempotent consumers (`v0.2`) | Scaffolded (no runnable logic) |
+| 3 | Processor simulator, timeouts, retry, circuit breaker, bulkhead (`v0.1`) | Done, tagged `v0.1`. Reconciliation of unknown outcomes deferred |
+| 4 | Kafka, transactional outbox, ledger service, idempotent consumers (`v0.2`) | **In progress**: broker, topics, producer config, event contract, outbox and multi-instance publisher done; the ledger consumer next |
 | 5 | Redis cache and idempotency acceleration, measured | Not started |
 | 6 | OpenTelemetry, Prometheus, Grafana, structured logging | Not started |
 | 7 | Kubernetes, Helm, probes, HPA scaling experiments | Not started |

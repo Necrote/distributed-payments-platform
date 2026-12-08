@@ -38,6 +38,27 @@ spring:
     locations: classpath:db/migration
     baseline-on-migrate: false      # this database has no pre-Flyway history; fail loudly if it does
 
+  # Phase 4. Two listeners on the broker, and the wrong one is a trap: localhost:29092 is for the
+  # host (IDE, tests); inside the compose network it's kafka:9092, which docker-compose.yml sets.
+  # The other way round connects, gets told to use an address it can't reach, and hangs on metadata.
+  kafka:
+    bootstrap-servers: ${KAFKA_BOOTSTRAP_SERVERS:localhost:29092}
+    producer:
+      # The broker confirms only once every in-sync replica has the message. With one broker that is
+      # one replica, so today acks=all buys little - but it's the setting that is correct on a real
+      # cluster, and the one that must not be forgotten when there is one.
+      acks: all
+      properties:
+        # Retries can't duplicate or reorder a message within a partition. Kafka 3's default when
+        # acks=all, stated anyway so nobody has to know that.
+        enable.idempotence: true
+        # Timeouts are explicit here too. send() blocks for up to max.block.ms waiting for metadata
+        # - 60s by default, and the wrong listener is how you meet it. delivery.timeout.ms bounds the
+        # whole send, retries included, and must be at least linger.ms + request.timeout.ms.
+        max.block.ms: 10000
+        request.timeout.ms: 10000
+        delivery.timeout.ms: 30000
+
   threads:
     virtual:
       # Java 21 virtual threads for the servlet container. Turn this ON deliberately in Phase 8 and
@@ -88,6 +109,15 @@ payments:
     total-deadline: 4400ms
   idempotency:
     key-ttl: 24h                    # how long a replayed key returns the original response
+  outbox:
+    publisher:
+      enabled: ${PAYMENTS_OUTBOX_PUBLISHER_ENABLED:true}
+      # Wait this long after a drain finishes before looking again. Every instance polls; SKIP
+      # LOCKED keeps them from taking the same rows.
+      poll-interval-ms: 500
+      # Rows locked per transaction. Bigger batches hold their locks, and a database connection,
+      # for longer while each is sent.
+      batch-size: 100
 
 resilience4j:
   timelimiter:

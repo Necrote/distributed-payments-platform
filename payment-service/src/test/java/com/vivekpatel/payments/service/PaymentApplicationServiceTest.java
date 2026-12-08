@@ -20,6 +20,8 @@ import com.vivekpatel.payments.domain.Money;
 import com.vivekpatel.payments.domain.Payment;
 import com.vivekpatel.payments.domain.PaymentAttempt;
 import com.vivekpatel.payments.domain.PaymentStatus;
+import com.vivekpatel.payments.events.PaymentEvent;
+import com.vivekpatel.payments.outbox.Outbox;
 import com.vivekpatel.payments.persistence.IdempotencyKeyRepository;
 import com.vivekpatel.payments.persistence.PaymentAttemptRepository;
 import com.vivekpatel.payments.persistence.PaymentRepository;
@@ -30,6 +32,7 @@ import java.time.ZoneOffset;
 import java.util.Optional;
 import java.util.UUID;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
 
 /**
  * The two halves of an authorisation, with the repositories mocked: which status, which attempt
@@ -45,9 +48,137 @@ class PaymentApplicationServiceTest {
     private final PaymentRepository payments = mock(PaymentRepository.class);
     private final IdempotencyKeyRepository keys = mock(IdempotencyKeyRepository.class);
     private final PaymentAttemptRepository attempts = mock(PaymentAttemptRepository.class);
+    private final Outbox outbox = mock(Outbox.class);
     private final ObjectMapper mapper = JsonMapper.builder().findAndAddModules().build();
     private final PaymentApplicationService service =
-            new PaymentApplicationService(payments, keys, attempts, mapper, FIXED, Duration.ofHours(24));
+            new PaymentApplicationService(payments, keys, attempts, outbox, mapper, FIXED, Duration.ofHours(24));
+
+    @Test
+    void creatingAPaymentRecordsPaymentCreatedForItsOwnTransaction() {
+        when(payments.save(any(Payment.class))).then(returnsFirstArg());
+
+        Payment payment = service.create("m-1", Money.of(12500, "INR"), "tok", null, null);
+
+        PaymentEvent.PaymentCreated event = recorded(PaymentEvent.PaymentCreated.class);
+        assertThat(event.paymentId()).isEqualTo(payment.getId());
+        assertThat(event.merchantId()).isEqualTo("m-1");
+        assertThat(event.amountMinor()).isEqualTo(12500);
+        assertThat(event.currency()).isEqualTo("INR");
+        assertThat(event.occurredAt()).isEqualTo(payment.getCreatedAt());
+    }
+
+    @Test
+    void creatingWithAKeyClaimsItAndStoresTheCreatedResponseForReplays() {
+        when(payments.save(any(Payment.class))).then(returnsFirstArg());
+        IdempotencyKey[] claimed = new IdempotencyKey[1];
+        when(keys.saveAndFlush(any(IdempotencyKey.class))).then(inv -> claimed[0] = inv.getArgument(0));
+
+        Payment payment = service.create("m-1", Money.of(12500, "INR"), "tok", "ref", "key-1");
+
+        assertThat(claimed[0].getIdempotencyKey()).isEqualTo("key-1");
+        assertThat(claimed[0].getRequestHash())
+                .isEqualTo(PaymentApplicationService.requestHash("m-1", Money.of(12500, "INR"), "tok", "ref"));
+        assertThat(claimed[0].getPaymentId()).isEqualTo(payment.getId());
+        assertThat(claimed[0].getResponseStatus()).isEqualTo(201);
+        assertThat(claimed[0].getResponseBody()).contains("\"status\":\"CREATED\"");
+        recorded(PaymentEvent.PaymentCreated.class);
+    }
+
+    @Test
+    void creatingWithoutAKeyClaimsNothing() {
+        when(payments.save(any(Payment.class))).then(returnsFirstArg());
+
+        service.create("m-1", Money.of(12500, "INR"), "tok", null, null);
+
+        verifyNoInteractions(keys);
+    }
+
+    @Test
+    void anApprovalRecordsPaymentAuthorizedWithTheProcessorsReference() {
+        Payment payment = processing();
+        PaymentAttempt attempt = pendingAttemptFor(payment);
+
+        service.completeAuthorization(
+                attempt.getId(), new AttemptResult(AttemptOutcome.SUCCESS, "auth_1", null), LATENCY, null);
+
+        PaymentEvent.PaymentAuthorized event = recorded(PaymentEvent.PaymentAuthorized.class);
+        assertThat(event.paymentId()).isEqualTo(payment.getId());
+        assertThat(event.authorizationId()).isEqualTo("auth_1");
+        assertThat(event.amountMinor()).isEqualTo(12500);
+        assertThat(event.occurredAt()).isEqualTo(payment.getUpdatedAt());
+    }
+
+    @Test
+    void aDeclineRecordsPaymentFailedWithTheReason() {
+        Payment payment = processing();
+        PaymentAttempt attempt = pendingAttemptFor(payment);
+
+        service.completeAuthorization(
+                attempt.getId(), new AttemptResult(AttemptOutcome.FAILURE, null, "INSUFFICIENT_FUNDS"), LATENCY, null);
+
+        PaymentEvent.PaymentFailed event = recorded(PaymentEvent.PaymentFailed.class);
+        assertThat(event.paymentId()).isEqualTo(payment.getId());
+        assertThat(event.reason()).isEqualTo("INSUFFICIENT_FUNDS");
+        assertThat(event.merchantId()).isEqualTo("m-1");
+    }
+
+    @Test
+    void aFailureWithNoCodeStillHasAReasonSoTheEventCannotFailTheTransaction() {
+        Payment payment = processing();
+        PaymentAttempt attempt = pendingAttemptFor(payment);
+
+        service.completeAuthorization(
+                attempt.getId(), new AttemptResult(AttemptOutcome.FAILURE, null, null), LATENCY, null);
+
+        assertThat(recorded(PaymentEvent.PaymentFailed.class).reason()).isEqualTo("UNSPECIFIED");
+    }
+
+    @Test
+    void anUnknownOutcomeRecordsNoEventBecauseNothingHappenedThatIsKnown() {
+        Payment payment = processing();
+        PaymentAttempt attempt = pendingAttemptFor(payment);
+
+        service.completeAuthorization(
+                attempt.getId(), new AttemptResult(AttemptOutcome.TIMEOUT, null, "READ_TIMEOUT"), LATENCY, null);
+
+        verifyNoInteractions(outbox);
+    }
+
+    @Test
+    void aCaptureRecordsPaymentCaptured() {
+        Payment payment = Payment.create("m-1", Money.of(12500, "INR"), "tok", null, FIXED);
+        payment.transitionTo(PaymentStatus.PROCESSING, FIXED);
+        payment.transitionTo(PaymentStatus.AUTHORIZED, FIXED);
+        stored(payment);
+
+        Payment captured = service.capture(payment.getId());
+
+        assertThat(captured).isSameAs(payment);
+        assertThat(captured.getStatus()).isEqualTo(PaymentStatus.CAPTURED);
+        PaymentEvent.PaymentCaptured event = recorded(PaymentEvent.PaymentCaptured.class);
+        assertThat(event.paymentId()).isEqualTo(payment.getId());
+        assertThat(event.amountMinor()).isEqualTo(12500);
+        assertThat(event.currency()).isEqualTo("INR");
+    }
+
+    @Test
+    void startingAnAuthorisationRecordsNoEvent() {
+        // PROCESSING is internal: nobody downstream acts on "a call is in flight".
+        Payment payment = stored(Payment.create("m-1", Money.of(12500, "INR"), "tok", null, FIXED));
+        when(attempts.save(any(PaymentAttempt.class))).then(returnsFirstArg());
+
+        service.startAuthorization(payment.getId(), "authorize:x");
+
+        verifyNoInteractions(outbox);
+    }
+
+    /** The single event recorded, of the expected type. */
+    private <T extends PaymentEvent> T recorded(Class<T> type) {
+        ArgumentCaptor<PaymentEvent> event = ArgumentCaptor.forClass(PaymentEvent.class);
+        verify(outbox).record(event.capture());
+        assertThat(event.getAllValues()).singleElement().isInstanceOf(type);
+        return type.cast(event.getValue());
+    }
 
     @Test
     void startMovesToProcessingAndOpensAPendingAttempt() {
