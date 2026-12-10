@@ -43,6 +43,26 @@ services:
       - "-c"
       - "max_connections=100"
 
+  # ------------------------------------------------------------------------------------------
+  # Phase 4 (Day 25): ledger-service's roles and schema - ledger_owner runs its migrations and owns
+  # its tables, ledger_app is what it connects as (INSERT and SELECT only). Runs the same file the
+  # ledger tests run, then exits. A one-shot service rather than /docker-entrypoint-initdb.d,
+  # because init scripts only run on an empty volume, and an existing database needs the roles too.
+  # Idempotent, so it's safe on every `up`. No profile: it's a few milliseconds and some roles.
+  # ------------------------------------------------------------------------------------------
+  postgres-init:
+    image: postgres:16-alpine
+    container_name: dpp-postgres-init
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+    environment:
+      PGPASSWORD: payments
+    volumes:
+      - ./infra/postgres:/init:ro
+    command: ["psql", "-h", "postgres", "-U", "payments", "-d", "payments", "-v", "ON_ERROR_STOP=1", "-f", "/init/ledger-roles.sql"]
+
   payment-service:
     build: ./payment-service
     image: dpp/payment-service:local
