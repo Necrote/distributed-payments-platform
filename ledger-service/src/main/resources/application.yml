@@ -1,19 +1,34 @@
-# ledger-service - Phase 4. Present so the module boots and reports health from the day it appears.
+# ledger-service. Its own schema (`ledger`), its own migrations, and two database roles - see
+# infra/postgres/ledger-roles.sql, which must have run once before this starts.
 spring:
   application:
     name: ledger-service
   datasource:
-    url: ${LEDGER_DB_URL:jdbc:postgresql://localhost:15432/payments}
-    username: ${LEDGER_DB_USER:payments}
-    password: ${LEDGER_DB_PASSWORD:payments}
+    # The application connects as ledger_app: INSERT and SELECT on its tables, nothing else. Not the
+    # owner of anything, so the database refuses an UPDATE or DELETE on the ledger even if a bug tries one.
+    url: ${LEDGER_DB_URL:jdbc:postgresql://localhost:15432/payments?currentSchema=ledger}
+    username: ${LEDGER_DB_USER:ledger_app}
+    password: ${LEDGER_DB_PASSWORD:ledger_app}
   jpa:
     open-in-view: false
     hibernate:
       ddl-auto: validate
+    properties:
+      hibernate:
+        default_schema: ledger
   flyway:
-    # TODO Phase 4 (Day 25): this service owns ledger_entries and processed_events. Create its own
-    # migrations here and remove those tables from payment-service's V1 with a V2 migration.
-    enabled: false
+    enabled: true
+    locations: classpath:db/migration
+    # Migrations run as ledger_owner, which owns the schema and creates the tables. Same URL as the
+    # datasource, different user: DDL rights live with the migrations, not with the running service.
+    user: ${LEDGER_MIGRATION_USER:ledger_owner}
+    password: ${LEDGER_MIGRATION_PASSWORD:ledger_owner}
+    schemas: ledger
+    default-schema: ledger
+    # The schema comes from ledger-roles.sql, owned by ledger_owner. If it's missing, fail at
+    # startup instead of creating one owned by whoever this connected as.
+    create-schemas: false
+    baseline-on-migrate: false
 
   # TODO Phase 4 (Day 26): Kafka consumer configuration.
   # kafka:

@@ -1,10 +1,24 @@
 package com.vivekpatel.ledger.domain;
 
+import jakarta.persistence.Column;
+import jakarta.persistence.Entity;
+import jakarta.persistence.EnumType;
+import jakarta.persistence.Enumerated;
+import jakarta.persistence.Id;
+import jakarta.persistence.Table;
+import java.time.Instant;
+import java.util.Objects;
+import java.util.UUID;
+import org.hibernate.annotations.Immutable;
+import org.hibernate.annotations.JdbcTypeCode;
+import org.hibernate.type.SqlTypes;
+import org.springframework.data.domain.Persistable;
+
 /**
- * The design of the ledger, written down before any of it is built.
+ * One line of the ledger, and the design of the ledger, written down before any of it was built.
  *
- * <p><b>Read this before Day 25.</b> Everything below is decided; the implementation is mechanical
- * once the rules are clear, and the rules are the part an interviewer will probe.
+ * <p>Everything below was decided first; the implementation is mechanical once the rules are clear,
+ * and the rules are the part an interviewer will probe.
  *
  * <h2>1. Double entry, in one sentence</h2>
  *
@@ -78,21 +92,128 @@ package com.vivekpatel.ledger.domain;
  * that demonstrates the principle" is a strong answer. "I ran out of time" is not, and they sound
  * identical unless you wrote the scope down first.
  *
- * <h2>6. TODO Phase 4 (Day 25-28)</h2>
+ * <h2>6. Where each rule lives now (Day 25)</h2>
  *
- * <ol>
- *   <li>Make this a JPA entity mapped to {@code ledger_entries} - all fields final-ish, no setters,
- *       no public no-arg constructor beyond what JPA requires.</li>
- *   <li>Add {@code AccountType} and {@code Direction} enums rather than strings in the domain.</li>
- *   <li>Own the schema here: move {@code ledger_entries} and {@code processed_events} out of
- *       payment-service's V1 migration into this service's own Flyway migration and schema.</li>
- *   <li>Write the invariant test first, then the consumer.</li>
- * </ol>
+ * <ul>
+ *   <li><b>Own schema.</b> {@code ledger_entries} and {@code processed_events} are in schema
+ *       {@code ledger}, created by this service's {@code V1__ledger_schema.sql}; payment-service's
+ *       V5 dropped its drafts.</li>
+ *   <li><b>Append-only.</b> The service connects as {@code ledger_app}: INSERT and SELECT only, and
+ *       not the tables' owner, so the database answers an UPDATE or DELETE with "permission denied".
+ *       This class is also {@code @Immutable} with no setters, so the application never tries.</li>
+ *   <li><b>Accounts and directions</b> are enums here and CHECK constraints there.</li>
+ *   <li><b>Still to come:</b> the invariant test, then the consumer (Day 26 on).</li>
+ * </ul>
  */
-public final class LedgerEntry {
+@Entity
+@Table(name = "ledger_entries", schema = "ledger")
+@Immutable
+public class LedgerEntry implements Persistable<UUID> {
 
-    private LedgerEntry() {
-        // TODO Phase 4 (Day 25): replace this placeholder with the real entity described above.
-        throw new UnsupportedOperationException("Not implemented until Phase 4");
+    @Id
+    private UUID id;
+
+    @Column(name = "transaction_ref", nullable = false, updatable = false)
+    private UUID transactionRef;
+
+    @Column(name = "payment_id", nullable = false, updatable = false)
+    private UUID paymentId;
+
+    @Enumerated(EnumType.STRING)
+    @Column(name = "account", nullable = false, updatable = false, length = 64)
+    private AccountType account;
+
+    @Enumerated(EnumType.STRING)
+    @Column(name = "direction", nullable = false, updatable = false, length = 6)
+    private Direction direction;
+
+    @Column(name = "amount_minor", nullable = false, updatable = false)
+    private long amountMinor;
+
+    @JdbcTypeCode(SqlTypes.CHAR)
+    @Column(name = "currency", nullable = false, updatable = false, length = 3)
+    private String currency;
+
+    @Column(name = "event_id", nullable = false, updatable = false)
+    private UUID eventId;
+
+    @Column(name = "created_at", nullable = false, updatable = false)
+    private Instant createdAt;
+
+    /** For JPA only. */
+    protected LedgerEntry() {
+    }
+
+    private LedgerEntry(UUID transactionRef, UUID paymentId, AccountType account, Direction direction,
+                        long amountMinor, String currency, UUID eventId, Instant createdAt) {
+        if (amountMinor <= 0) {
+            throw new IllegalArgumentException("amountMinor must be positive; the sign is the direction");
+        }
+        if (currency == null || currency.length() != 3) {
+            throw new IllegalArgumentException("currency must be a 3-letter ISO 4217 code");
+        }
+        this.id = UUID.randomUUID();
+        this.transactionRef = Objects.requireNonNull(transactionRef, "transactionRef");
+        this.paymentId = Objects.requireNonNull(paymentId, "paymentId");
+        this.account = Objects.requireNonNull(account, "account");
+        this.direction = Objects.requireNonNull(direction, "direction");
+        this.amountMinor = amountMinor;
+        this.currency = currency;
+        this.eventId = Objects.requireNonNull(eventId, "eventId");
+        this.createdAt = Objects.requireNonNull(createdAt, "createdAt");
+    }
+
+    /** One line. Lines are only ever written in balanced sets; posting them is the consumer's job. */
+    public static LedgerEntry line(UUID transactionRef, UUID paymentId, AccountType account, Direction direction,
+                                   long amountMinor, String currency, UUID eventId, Instant createdAt) {
+        return new LedgerEntry(transactionRef, paymentId, account, direction, amountMinor, currency, eventId,
+                createdAt);
+    }
+
+    /**
+     * Always new: a ledger line is inserted once and never saved again, so {@code save} is always an
+     * INSERT. Saving a line that already exists fails on the primary key rather than turning into an
+     * update.
+     */
+    @Override
+    public boolean isNew() {
+        return true;
+    }
+
+    @Override
+    public UUID getId() {
+        return id;
+    }
+
+    public UUID getTransactionRef() {
+        return transactionRef;
+    }
+
+    public UUID getPaymentId() {
+        return paymentId;
+    }
+
+    public AccountType getAccount() {
+        return account;
+    }
+
+    public Direction getDirection() {
+        return direction;
+    }
+
+    public long getAmountMinor() {
+        return amountMinor;
+    }
+
+    public String getCurrency() {
+        return currency;
+    }
+
+    public UUID getEventId() {
+        return eventId;
+    }
+
+    public Instant getCreatedAt() {
+        return createdAt;
     }
 }

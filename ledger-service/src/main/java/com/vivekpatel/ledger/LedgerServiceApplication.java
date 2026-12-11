@@ -4,7 +4,8 @@ import org.springframework.boot.SpringApplication;
 import org.springframework.boot.autoconfigure.SpringBootApplication;
 
 /**
- * Phase 4 (Day 25). Boots, exposes actuator, and does nothing else until the consumer exists.
+ * Phase 4. Boots, migrates its own schema ({@code ledger}) as {@code ledger_owner}, connects as
+ * {@code ledger_app}, and exposes actuator. Nothing consumes events until the consumer exists (Day 26).
  *
  * <p>Committing an empty service early is deliberate: it makes the service boundary a decision in
  * the commit history rather than a refactor later, and it keeps the CI matrix honest from the day
