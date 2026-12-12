@@ -16,8 +16,9 @@ env:
 jobs:
   # -------------------------------------------------------------------------------------------
   # One job per service that actually has code. processor-simulator joined in Phase 3 (Day 13);
-  # ledger-service joins in Phase 4 as a one-line change, and until then CI does not pretend to
-  # build things that are empty.
+  # ledger-service in Phase 4 (Day 25), when it got its own schema, its roles and a test that an
+  # UPDATE on the ledger is refused by the database. Its tests read ../infra/postgres, which the
+  # full checkout provides.
   # -------------------------------------------------------------------------------------------
   build:
     name: build ${{ matrix.service }}
@@ -28,7 +29,7 @@ jobs:
         service:
           - payment-service
           - processor-simulator
-          # - ledger-service        # enable in Phase 4 (Day 25)
+          - ledger-service
 
     steps:
       - uses: actions/checkout@v4
