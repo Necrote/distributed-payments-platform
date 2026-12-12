@@ -242,6 +242,50 @@ flowchart LR
 | `processor-simulator` | A fake external processor whose only job is to fail on demand: slow, 500, 429, intermittent, duplicate response, total outage. |
 | `ledger-service` | Consumes payment events and posts append-only double-entry ledger lines. Idempotent, because Kafka delivers at least once. |
 
+### Who owns which tables
+
+The two services share one PostgreSQL instance locally, and **not one table**:
+
+| | payment-service | ledger-service |
+|---|---|---|
+| Schema | `public` | `ledger` |
+| Tables | `payments`, `idempotency_keys`, `payment_attempts`, `refunds`, `outbox_events` | `ledger_entries`, `processed_events` |
+| Migrations | its own Flyway, V1–V5 | its own Flyway, run as `ledger_owner` |
+| Connects as | `payments` | `ledger_app`: INSERT and SELECT on its two tables, nothing else |
+
+The ledger's tables were first drafted in payment-service's V1, to keep the data model in one
+place. Day 25 moved them: ledger-service creates them in its own schema, and payment-service's V5
+drops its copies, refusing to drop them if they have rows. Two services writing one table is a
+shared database with extra steps: neither could change "its" table without coordinating with the
+other. Now the only way data crosses between them is a Kafka event.
+
+**Append-only is enforced by the database, not by a comment.**
+- ledger-service runs as `ledger_app`, which can INSERT and SELECT and nothing more. It is not the
+  tables' owner, because an owner can always UPDATE and a GRANT can't take that away. The owner,
+  `ledger_owner`, only runs migrations.
+- An UPDATE, DELETE or TRUNCATE on `ledger_entries` or `processed_events` fails with
+  `permission denied`, both in `LedgerSchemaIT` and on the real stack:
+
+  ```bash
+  docker exec -e PGPASSWORD=ledger_app dpp-postgres psql -h localhost -U ledger_app -d payments \
+    -c "UPDATE ledger.ledger_entries SET amount_minor = 1"
+  # ERROR:  permission denied for table ledger_entries
+  ```
+
+- Reading payment-service's tables is refused the same way.
+- **The service checks its own grants before it starts** (`AppendOnlyGuard`). If its role could
+  UPDATE, DELETE or TRUNCATE the ledger, or owns it, it refuses to start. This exists because of a
+  real mistake on Day 25:
+  - A jar built during a mutation check, while UPDATE was temporarily granted, was run against the
+    real database.
+  - It applied that grant, and the service ran happily with it. The test had proven the source,
+    not what was deployed.
+  - Now that deployment fails at startup, with the reason.
+
+**Not yet symmetric:** payment-service still connects as `payments`, the database superuser, so
+nothing at the database level stops *it* from writing the ledger's tables. Giving it a
+non-superuser role of its own, as the ledger has, is the remaining step.
+
 ## Why this architecture?
 
 - **PostgreSQL is authoritative, everything else is derived.** Redis can be down and payments stay
@@ -485,7 +529,8 @@ Three different claims, and each one is true for its own reason.
 - The producer side is built and tested: resends, a stable event id, and the same message on every
   copy.
 - The HTTP edge and the processor call are built and tested.
-- **The ledger consumer isn't built.** Its tables are drafted in the schema, and until it exists and
+- **The ledger consumer isn't built.** Its tables exist in ledger-service's own schema, insert-only
+  for the service's role, and until the consumer exists and
   has a test that delivers the same event twice and gets one posting, the Kafka half of claim 3 is a
   design, not a result.
 
@@ -552,6 +597,10 @@ plus a deterministic twin that forces the stale read.
   state pairs tested. See [ADR-006](docs/adr/0006-payment-state-machine.md).
 - Money as `long` minor units + ISO-4217 currency, validated at the API (`400`, never a `500`).
 - PostgreSQL schema owned by Flyway; Hibernate only validates it.
+- Two services, two schemas: ledger-service owns `ledger.ledger_entries` and
+  `ledger.processed_events` through its own migrations, and its database role can only INSERT and
+  SELECT on them, so an UPDATE is a permission error. It refuses to start if that's ever not true.
+  See [Who owns which tables](#who-owns-which-tables).
 - Idempotent `POST /payments`: replay with the original response, `422` for a reused key with a
   different body, proven under concurrency against a real PostgreSQL. See [Idempotency](#idempotency).
 - Optimistic locking on the payment row: two simultaneous captures give exactly one capture, and
@@ -600,8 +649,11 @@ plus a deterministic twin that forces the stale read.
 - **Events are published but nothing consumes them, and there's no ledger.** Published rows are never
   deleted yet, so the outbox table only grows. A refund records no
   event either: `payment.refunded` means confirmed, and refunds only reach `REFUND_PENDING`.
-  `GET /payments/{id}/ledger` returns `501`, and `ledger-service` is a placeholder with no runnable
-  logic.
+  `GET /payments/{id}/ledger` returns `501`. `ledger-service` has its schema, its roles and its
+  entity, but no consumer yet, and it isn't in docker-compose yet: run it with
+  `cd ledger-service && mvn spring-boot:run` after `docker compose up -d`.
+- **payment-service runs as the database superuser.** The ledger's role is locked down; payment-service's
+  isn't yet, so the database doesn't stop it from touching the ledger's schema.
 - **Concurrency is proven for capture only.** Two simultaneous captures give exactly one `200`
   and one `409`, and the test fails if `@Version` is removed. Refund takes the same path but has
   no race test of its own yet.
